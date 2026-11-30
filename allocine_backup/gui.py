@@ -577,6 +577,14 @@ class App(ctk.CTk):
                 "Profil introuvable, vérifie l'adresse"
             )
             message = "Profil introuvable sur AlloCiné."
+        elif (isinstance(error, requests.HTTPError)
+                and error.response is not None
+                and error.response.status_code == 403):
+            # Cloudflare's anti-bot protection, not a connection problem
+            message = "AlloCiné a refusé l'accès (protection anti-robots)."
+        elif isinstance(error, requests.exceptions.RetryError):
+            # Still rate limited (429) after every retry
+            message = "AlloCiné limite les requêtes, réessaie plus tard."
         elif isinstance(error, requests.RequestException):
             message = "AlloCiné est injoignable, vérifie ta connexion."
         elif isinstance(error, OSError):

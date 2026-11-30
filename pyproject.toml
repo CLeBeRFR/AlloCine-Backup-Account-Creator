@@ -10,9 +10,8 @@ readme = "README.md"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = [
-    "beautifulsoup4>=4.12",
     "customtkinter>=5.2",
-    "requests>=2.31",
+    "scrapling[fetchers]>=0.5.2",
 ]
 
 [project.urls]

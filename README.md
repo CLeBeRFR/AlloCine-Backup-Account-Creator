@@ -91,6 +91,12 @@ Comment les notes sont converties :
 > [!NOTE]
 > L'année de sortie n'apparaît pas sur le profil : l'application ouvre donc la fiche de chaque titre, une requête toutes les 0,5 seconde pour ne pas être bloquée par AlloCiné. Compte environ 9 minutes pour 1 000 titres. Les sauvegardes `liste_notes_*.csv` sont écrites avant cette étape et restent disponibles même si elle est interrompue.
 
+## Protection anti-robots
+
+AlloCiné est protégé par Cloudflare. Les pages sont téléchargées avec [Scrapling](https://scrapling.readthedocs.io), qui imite l'empreinte réseau de Chrome : cela suffit en temps normal. Si Cloudflare bloque malgré tout, l'application bascule automatiquement sur le navigateur furtif de Scrapling, qui résout le défi Cloudflare (`solve_cloudflare`) puis reprend là où elle s'était arrêtée.
+
+La première bascule télécharge Chromium (environ 150 Mo, une seule fois). Il est rangé dans le dossier habituel de Playwright : `~/.cache/ms-playwright` sous Linux, `%LOCALAPPDATA%\ms-playwright` sous Windows. En mode navigateur, chaque page prend environ une seconde, plus quelques secondes pour chaque défi à résoudre.
+
 ## Format des fichiers
 
 Deux fichiers sont créés, `liste_notes_films.csv` et `liste_notes_series.csv`, au format attendu par un tableur réglé en français : séparateur `;`, note avec une virgule décimale, encodage UTF-8 reconnu par Excel.
@@ -124,6 +130,8 @@ python -m venv .venv && source .venv/bin/activate
 pip install -e .
 ```
 
+Le navigateur de Scrapling n'est utilisé que si Cloudflare bloque les requêtes, et Chromium est alors téléchargé automatiquement. Pour l'installer à l'avance : `python -m patchright install chromium`.
+
 | Commande | Rôle |
 | --- | --- |
 | `python -m allocine_backup.gui` | Lance l'interface graphique |
@@ -133,8 +141,8 @@ pip install -e .
 
 ```
 allocine_backup/
-├── scraper.py   # récupération des pages AlloCiné, écriture des CSV
-│                #   (sauvegarde et import SensCritique)
+├── scraper.py   # récupération des pages AlloCiné avec Scrapling,
+│                #   écriture des CSV (sauvegarde et import SensCritique)
 ├── cli.py       # ligne de commande
 ├── gui.py       # interface graphique (CustomTkinter)
 └── assets/      # logo et icône, générés par tools/generate_logo.py

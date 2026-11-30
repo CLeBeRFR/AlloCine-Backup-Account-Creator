@@ -17,13 +17,17 @@ from pathlib import Path
 from tkinter import filedialog
 
 import customtkinter as ctk
-import requests
 
 from allocine_backup.scraper import (
     MEDIA_TYPES,
     MIN_REQUEST_INTERVAL,
     SENSCRITIQUE_STEP,
+    AccessDeniedError,
+    AlloCineError,
+    BrowserError,
     ExportResult,
+    HTTPStatusError,
+    RateLimitedError,
     export_profile,
     parse_member_id,
 )
@@ -570,22 +574,20 @@ class App(ctk.CTk):
                 is_skipped = (step == SENSCRITIQUE_STEP
                               and not self._senscritique_requested)
                 row.reset("Non demandé" if is_skipped else "En attente")
-        if (isinstance(error, requests.HTTPError)
-                and error.response is not None
-                and error.response.status_code == 404):
+        if isinstance(error, HTTPStatusError) and error.status == 404:
             self._url_entry.show_error(
                 "Profil introuvable, vérifie l'adresse"
             )
             message = "Profil introuvable sur AlloCiné."
-        elif (isinstance(error, requests.HTTPError)
-                and error.response is not None
-                and error.response.status_code == 403):
-            # Cloudflare's anti-bot protection, not a connection problem
+        elif isinstance(error, AccessDeniedError):
+            # Cloudflare's anti-bot protection, even through the browser
             message = "AlloCiné a refusé l'accès (protection anti-robots)."
-        elif isinstance(error, requests.exceptions.RetryError):
-            # Still rate limited (429) after every retry
+        elif isinstance(error, RateLimitedError):
             message = "AlloCiné limite les requêtes, réessaie plus tard."
-        elif isinstance(error, requests.RequestException):
+        elif isinstance(error, BrowserError):
+            message = ("Le navigateur nécessaire pour passer la protection "
+                       "anti-robots n'a pas pu démarrer.")
+        elif isinstance(error, AlloCineError):
             message = "AlloCiné est injoignable, vérifie ta connexion."
         elif isinstance(error, OSError):
             self._dir_entry.show_error("Impossible d'écrire dans ce dossier")

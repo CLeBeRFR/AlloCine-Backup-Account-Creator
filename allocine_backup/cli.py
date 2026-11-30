@@ -9,9 +9,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-import requests
-
-from allocine_backup.scraper import export_profile
+from allocine_backup.scraper import AlloCineError, export_profile
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -59,7 +57,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     except ValueError as error:
         parser.error(str(error))
-    except requests.RequestException as error:
+    except AlloCineError as error:
         print(f"Erreur de connexion à AlloCiné : {error}", file=sys.stderr)
         return 1
     except OSError as error:

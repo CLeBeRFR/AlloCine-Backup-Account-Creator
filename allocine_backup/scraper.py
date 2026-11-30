@@ -1,7 +1,9 @@
 """Fetch the ratings of an AlloCiné profile and export them to CSV files.
 
 AlloCiné has no export feature nor public API, so ratings are scraped from
-the profile pages ``/membre-<id>/films/`` and ``/membre-<id>/series/``.
+the profile pages ``/membre-<id>/films/`` and ``/membre-<id>/series/``,
+with Scrapling (https://scrapling.readthedocs.io): its HTTP fetcher by
+default, and its stealth browser should Cloudflare block the requests.
 
 Two formats are written:
 
@@ -14,35 +16,45 @@ Two formats are written:
 
 import base64
 import binascii
+import contextlib
 import csv
+import logging
+import os
 import re
+import subprocess
+import sys
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlencode
 
-import requests
-from bs4 import BeautifulSoup, Tag
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
+from curl_cffi import CurlError
+from patchright.sync_api import Error as BrowserLibraryError
+from scrapling import Selector
+from scrapling.engines.toolbelt.custom import Response
+from scrapling.fetchers import FetcherSession, StealthySession
 
 ALLOCINE_URL = "https://www.allocine.fr"
 # URL path segments of the profile pages, also used in the CSV file names
 MEDIA_TYPES = ("films", "series")
 REQUEST_TIMEOUT = 30  # seconds
+# The stealth browser counts in milliseconds. Scrapling asks for at least a
+# minute when it may have to solve a Cloudflare challenge.
+BROWSER_TIMEOUT = 60_000  # milliseconds
+# Scrapling retries requests that fail at the network level (lost
+# connection, timeout), but not HTTP errors, which are handled below
+NETWORK_RETRIES = 3
 # AlloCiné (behind Cloudflare) blocks clients for a few minutes, with 429
 # responses, after about 250 requests at 15 per second. Requests are sent
 # one at a time and spaced out to stay well below that rate.
 MIN_REQUEST_INTERVAL = 0.5  # seconds
 # Should a block happen anyway, retry with an exponential backoff (10, 20,
 # 40... seconds, at most 2 minutes) or the delay the server asks for
-RETRY_POLICY = Retry(
-    total=6,
-    backoff_factor=5,
-    status_forcelist=(429, 500, 502, 503, 504),
-    allowed_methods=("GET",),
-    respect_retry_after_header=True,
-)
+RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
+MAX_RETRIES = 6
+RETRY_BACKOFF = 10  # seconds, doubled after each attempt
+MAX_RETRY_DELAY = 120  # seconds
 
 MEMBER_ID_PATTERN = re.compile(r"membre-[A-Z0-9]+")
 # Each card holds the poster of the title, whose alt text is prefixed
@@ -78,10 +90,71 @@ PRODUCTION_YEAR_PATTERN = re.compile(
 )
 YEAR_PATTERN = re.compile(r"\b(1[89]\d\d|2\d{3})\b")
 
+
+def default_browsers_path() -> Path:
+    """Return the folder where Playwright stores its browsers by default."""
+    if sys.platform == "win32":
+        return Path(os.environ.get("LOCALAPPDATA", Path.home())) / (
+            "ms-playwright"
+        )
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Caches" / "ms-playwright"
+    return Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / (
+        "ms-playwright"
+    )
+
+
+# In the PyInstaller executable, patchright looks for Chromium next to its
+# driver, in the temporary folder the executable extracts itself to, which
+# is deleted on exit. The usual cache folder keeps the download instead.
+if getattr(sys, "frozen", False):
+    os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH",
+                          str(default_browsers_path()))
+
+# Scrapling logs every request at the INFO level, which would flood the
+# command line output
+logging.getLogger("scrapling").setLevel(logging.WARNING)
+
 LogCallback = Callable[[str], None]
 # Called with the current step (a media type or SENSCRITIQUE_STEP), the
 # number of items processed and the total number of items of the step
 ProgressCallback = Callable[[str, int, int], None]
+
+
+class AlloCineError(Exception):
+    """A page of AlloCiné could not be downloaded."""
+
+
+class HTTPStatusError(AlloCineError):
+    """AlloCiné answered with an HTTP error."""
+
+    def __init__(self, status: int, url: str) -> None:
+        super().__init__(f"erreur HTTP {status} pour {url}")
+        self.status = status
+        self.url = url
+
+
+class AccessDeniedError(HTTPStatusError):
+    """Cloudflare's anti-bot protection blocked the request."""
+
+    def __init__(self, status: int, url: str) -> None:
+        super().__init__(status, url)
+        self.args = (
+            f"accès refusé par la protection anti-robots ({status}) pour "
+            f"{url}",
+        )
+
+
+class RateLimitedError(HTTPStatusError):
+    """Still rate limited (429) after every retry."""
+
+
+class NetworkError(AlloCineError):
+    """AlloCiné could not be reached."""
+
+
+class BrowserError(AlloCineError):
+    """The browser used to get past Cloudflare could not be started."""
 
 
 @dataclass(frozen=True)
@@ -109,30 +182,192 @@ def ignore_progress(step: str, done: int, total: int) -> None:
     """Default progress callback, which does nothing."""
 
 
-class ThrottledSession(requests.Session):
-    """HTTP session that waits a minimum interval between two requests.
+def is_cloudflare_block(response: Response) -> bool:
+    """Tell whether Cloudflare refused a request instead of AlloCiné.
 
-    Not thread-safe: requests must be sent from a single thread.
+    Cloudflare marks its challenges with a ``cf-mitigated`` header, and
+    answers 403 to the clients it blocks outright.
+    """
+    headers = {key.lower(): value for key, value in response.headers.items()}
+    if "cf-mitigated" in headers:
+        return True
+    return (response.status == 403
+            and "cloudflare" in str(headers.get("server", "")).lower())
+
+
+def retry_delay(response: Response, attempt: int) -> float:
+    """Return how long to wait before retrying a failed request."""
+    headers = {key.lower(): value for key, value in response.headers.items()}
+    retry_after = str(headers.get("retry-after", ""))
+    if retry_after.isdigit():
+        return min(int(retry_after), MAX_RETRY_DELAY)
+    return min(RETRY_BACKOFF * 2 ** attempt, MAX_RETRY_DELAY)
+
+
+def install_browser() -> None:
+    """Download the Chromium build used by Scrapling's stealth browser.
+
+    Same as ``patchright install chromium``, but through the driver bundled
+    with patchright, so that it also works from the PyInstaller executable
+    where there is no Python interpreter to run ``-m patchright``.
+    """
+    from patchright._impl._driver import (
+        compute_driver_executable,
+        get_driver_env,
+    )
+
+    node, cli = compute_driver_executable()
+    subprocess.run(
+        [node, cli, "install", "chromium"],
+        env=get_driver_env(),
+        check=True,
+        capture_output=True,
+    )
+
+
+class AlloCineClient:
+    """Downloads AlloCiné pages with Scrapling, one at a time.
+
+    Pages are fetched with Scrapling's HTTP fetcher, which impersonates the
+    TLS fingerprint and headers of Chrome: that is enough for Cloudflare
+    most of the time, and fast. Should Cloudflare block it anyway, the
+    client switches for good to Scrapling's stealth browser, which solves
+    the Cloudflare challenge (``solve_cloudflare``). Chromium is downloaded
+    the first time the browser is needed.
+
+    Must be used as a context manager. Not thread-safe: requests must be
+    sent from a single thread.
     """
 
-    def __init__(self, min_interval: float) -> None:
-        super().__init__()
+    def __init__(
+        self,
+        min_interval: float = MIN_REQUEST_INTERVAL,
+        log: LogCallback = print,
+    ) -> None:
         self._min_interval = min_interval
+        self._log = log
         self._next_request_time = 0.0
+        self._stack = contextlib.ExitStack()
+        self._http = None
+        self._browser: StealthySession | None = None
 
-    def request(self, *args, **kwargs) -> requests.Response:
+    def __enter__(self) -> "AlloCineClient":
+        self._http = self._stack.enter_context(FetcherSession(
+            impersonate="chrome",
+            timeout=REQUEST_TIMEOUT,
+            retries=NETWORK_RETRIES,
+            follow_redirects=True,
+        ))
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self._stack.close()
+
+    @property
+    def uses_browser(self) -> bool:
+        """Whether Cloudflare forced the switch to the stealth browser."""
+        return self._browser is not None
+
+    def get(self, path: str, params: dict | None = None) -> Response:
+        """Download a page of AlloCiné, given its path.
+
+        Rate limits and server errors are retried with a backoff. Returns
+        the response whatever its status, except for the errors below.
+
+        Raises AccessDeniedError if Cloudflare still blocks the request,
+        RateLimitedError if AlloCiné still limits the requests after every
+        retry, NetworkError if AlloCiné cannot be reached and BrowserError
+        if the stealth browser cannot be started.
+        """
+        url = f"{ALLOCINE_URL}{path}"
+        if params:
+            url = f"{url}?{urlencode(params)}"
+        for attempt in range(MAX_RETRIES + 1):
+            response = self._fetch(url)
+            if response.status not in RETRY_STATUSES or attempt == MAX_RETRIES:
+                break
+            time.sleep(retry_delay(response, attempt))
+        if response.status == 429:
+            raise RateLimitedError(response.status, url)
+        return response
+
+    def _wait_turn(self) -> None:
+        """Wait for the minimum interval since the previous request."""
         delay = self._next_request_time - time.monotonic()
         if delay > 0:
             time.sleep(delay)
         self._next_request_time = time.monotonic() + self._min_interval
-        return super().request(*args, **kwargs)
+
+    def _fetch(self, url: str) -> Response:
+        """Send one request, switching to the browser if Cloudflare blocks."""
+        self._wait_turn()
+        if self._browser is None:
+            try:
+                response = self._http.get(url)
+            except CurlError as error:
+                raise NetworkError(str(error)) from error
+            if not is_cloudflare_block(response):
+                return response
+            self._log(
+                "Protection Cloudflare détectée, passage au navigateur "
+                "furtif..."
+            )
+            self._start_browser()
+        return self._fetch_with_browser(url)
+
+    def _fetch_with_browser(self, url: str) -> Response:
+        """Load a page in the browser, solving the Cloudflare challenge."""
+        try:
+            # Solving costs a few seconds per page even when there is no
+            # challenge, so it is only done when the page is blocked
+            response = self._browser.fetch(url)
+            if is_cloudflare_block(response):
+                response = self._browser.fetch(url, solve_cloudflare=True)
+        except BrowserLibraryError as error:
+            raise NetworkError(str(error)) from error
+        if is_cloudflare_block(response):
+            raise AccessDeniedError(response.status, url)
+        return response
+
+    def _open_browser(self) -> StealthySession:
+        return self._stack.enter_context(StealthySession(
+            headless=True,
+            # Enabled per request by _fetch_with_browser, when needed
+            solve_cloudflare=False,
+            timeout=BROWSER_TIMEOUT,
+            disable_resources=True,
+            retries=NETWORK_RETRIES,
+        ))
+
+    def _start_browser(self) -> None:
+        """Start the stealth browser, downloading Chromium if needed."""
+        try:
+            self._browser = self._open_browser()
+            return
+        except BrowserLibraryError as error:
+            if "Executable doesn't exist" not in str(error):
+                raise BrowserError(str(error)) from error
+        self._log(
+            "Téléchargement du navigateur (une seule fois, environ "
+            "150 Mo)..."
+        )
+        try:
+            install_browser()
+            self._browser = self._open_browser()
+        except (OSError, subprocess.CalledProcessError,
+                BrowserLibraryError) as error:
+            raise BrowserError(str(error)) from error
 
 
-def create_session() -> requests.Session:
-    """Return a throttled session that retries failed requests."""
-    session = ThrottledSession(MIN_REQUEST_INTERVAL)
-    session.mount("https://", HTTPAdapter(max_retries=RETRY_POLICY))
-    return session
+def raise_for_status(response: Response) -> None:
+    """Raise HTTPStatusError if the response is an HTTP error."""
+    if response.status >= 400:
+        raise HTTPStatusError(response.status, response.url)
+
+
+def create_client(log: LogCallback = print) -> AlloCineClient:
+    """Return the client used by an export."""
+    return AlloCineClient(MIN_REQUEST_INTERVAL, log)
 
 
 def parse_member_id(profile_url: str) -> str:
@@ -150,19 +385,15 @@ def parse_member_id(profile_url: str) -> str:
 
 
 def fetch_profile_page(
-    session: requests.Session, member_id: str, media_type: str, page: int
-) -> BeautifulSoup:
+    client: AlloCineClient, member_id: str, media_type: str, page: int
+) -> Selector:
     """Download and parse one page of the rated titles of a profile."""
-    response = session.get(
-        f"{ALLOCINE_URL}/{member_id}/{media_type}/",
-        params={"page": page},
-        timeout=REQUEST_TIMEOUT,
-    )
-    response.raise_for_status()
-    return BeautifulSoup(response.text, "html.parser")
+    response = client.get(f"/{member_id}/{media_type}/", {"page": page})
+    raise_for_status(response)
+    return response
 
 
-def count_pages(page: BeautifulSoup) -> int:
+def count_pages(page: Selector) -> int:
     """Return the number of pages announced by the pagination.
 
     The first page always links to the last one. Profiles that fit on a
@@ -171,19 +402,24 @@ def count_pages(page: BeautifulSoup) -> int:
     page_numbers = [
         int(text)
         for text in (
-            item.get_text(strip=True)
-            for item in page.select(".pagination-item-holder .item")
+            item.get_all_text(strip=True)
+            for item in page.css(".pagination-item-holder .item")
         )
         if text.isdigit()
     ]
     return max(page_numbers, default=1)
 
 
-def parse_half_stars(card: Tag) -> int | None:
+def css_classes(element: Selector) -> list[str]:
+    """Return the CSS classes of an element."""
+    return element.attrib.get("class", "").split()
+
+
+def parse_half_stars(card: Selector) -> int | None:
     """Return the rating of a card out of 10, or None if missing."""
-    stars = card.select_one(".rating-mdl.stareval-stars")
+    stars = card.css(".rating-mdl.stareval-stars").first
     if stars is not None:
-        for css_class in stars.get("class", []):
+        for css_class in css_classes(stars):
             match = RATING_CLASS_PATTERN.match(css_class)
             if match:
                 return int(match.group(1)) * 2 + (match.group(2) == "5")
@@ -202,25 +438,25 @@ def decode_obfuscated_link(css_class: str) -> str | None:
         return None
 
 
-def parse_page_path(card: Tag) -> str | None:
+def parse_page_path(card: Selector) -> str | None:
     """Return the path of the title page linked by a card."""
-    link = card.select_one(".meta-title-link")
+    link = card.css(".meta-title-link").first
     if link is None:
         return None
-    if link.has_attr("href"):
-        return link["href"]
-    for css_class in link.get("class", []):
+    if "href" in link.attrib:
+        return str(link.attrib["href"])
+    for css_class in css_classes(link):
         path = decode_obfuscated_link(css_class)
         if path is not None:
             return path
     return None
 
 
-def parse_ratings(page: BeautifulSoup, media_type: str) -> list[RatedTitle]:
+def parse_ratings(page: Selector, media_type: str) -> list[RatedTitle]:
     """Return the titles listed on a profile page."""
     ratings = []
-    for card in page.select("div.userprofile-entity-card-simple"):
-        title = card.find("img")["alt"]
+    for card in page.css("div.userprofile-entity-card-simple"):
+        title = str(card.css("img::attr(alt)").get(""))
         if title.startswith(POSTER_ALT_PREFIX):
             title = title[len(POSTER_ALT_PREFIX):]
         ratings.append(RatedTitle(
@@ -230,7 +466,7 @@ def parse_ratings(page: BeautifulSoup, media_type: str) -> list[RatedTitle]:
 
 
 def fetch_ratings(
-    session: requests.Session,
+    client: AlloCineClient,
     member_id: str,
     media_type: str,
     log: LogCallback = print,
@@ -241,7 +477,7 @@ def fetch_ratings(
         "Démarrage de la récupération des notes pour le type de média "
         f"{media_type}"
     )
-    first_page = fetch_profile_page(session, member_id, media_type, 1)
+    first_page = fetch_profile_page(client, member_id, media_type, 1)
     page_count = count_pages(first_page)
     log(f"Nombre de pages : {page_count}")
     log("Extraction des pages, le processus peut être long...")
@@ -249,7 +485,8 @@ def fetch_ratings(
     ratings = parse_ratings(first_page, media_type)
     on_progress(media_type, 1, page_count)
     for page_number in range(2, page_count + 1):
-        page = fetch_profile_page(session, member_id, media_type, page_number)
+        page = fetch_profile_page(client, member_id, media_type,
+                                  page_number)
         ratings.extend(parse_ratings(page, media_type))
         on_progress(media_type, page_number, page_count)
     log(
@@ -287,23 +524,22 @@ def parse_release_year(html: str, media_type: str) -> int | None:
 
 
 def fetch_release_year(
-    session: requests.Session, page_path: str, media_type: str
+    client: AlloCineClient, page_path: str, media_type: str
 ) -> int | None:
     """Return the release year of a title, or None if it is unknown.
 
     A missing page (404) is not an error: AlloCiné sometimes removes
     titles. Other failures, such as a lost connection, are raised.
     """
-    response = session.get(f"{ALLOCINE_URL}{page_path}",
-                           timeout=REQUEST_TIMEOUT)
-    if response.status_code == 404:
+    response = client.get(page_path)
+    if response.status == 404:
         return None
-    response.raise_for_status()
-    return parse_release_year(response.text, media_type)
+    raise_for_status(response)
+    return parse_release_year(str(response.html_content), media_type)
 
 
 def fetch_release_years(
-    session: requests.Session,
+    client: AlloCineClient,
     ratings: list[RatedTitle],
     on_progress: ProgressCallback = ignore_progress,
 ) -> dict[str, int | None]:
@@ -315,7 +551,7 @@ def fetch_release_years(
     years: dict[str, int | None] = {}
     on_progress(SENSCRITIQUE_STEP, 0, len(media_types))
     for path, media_type in media_types.items():
-        years[path] = fetch_release_year(session, path, media_type)
+        years[path] = fetch_release_year(client, path, media_type)
         on_progress(SENSCRITIQUE_STEP, len(years), len(media_types))
     return years
 
@@ -385,18 +621,18 @@ def export_profile(
     to write the SensCritique import file, which takes one request per
     title.
 
-    Raises ValueError for an invalid profile URL,
-    requests.RequestException for network errors and OSError when a file
-    cannot be written. The backup files are written before the release
-    years are fetched, so they are kept if that step fails.
+    Raises ValueError for an invalid profile URL, AlloCineError when a
+    page cannot be downloaded and OSError when a file cannot be written.
+    The backup files are written before the release years are fetched, so
+    they are kept if that step fails.
     """
     member_id = parse_member_id(profile_url)
     results = []
     all_ratings: list[RatedTitle] = []
-    with create_session() as session:
+    with create_client(log) as client:
         for media_type in MEDIA_TYPES:
             ratings = fetch_ratings(
-                session, member_id, media_type, log, on_progress
+                client, member_id, media_type, log, on_progress
             )
             path = output_dir / f"liste_notes_{media_type}.csv"
             write_allocine_csv(path, ratings)
@@ -409,7 +645,7 @@ def export_profile(
                 f"({len(all_ratings)} titres), le processus peut être "
                 "long..."
             )
-            years = fetch_release_years(session, all_ratings, on_progress)
+            years = fetch_release_years(client, all_ratings, on_progress)
             path = output_dir / SENSCRITIQUE_FILE_NAME
             count = write_senscritique_csv(path, all_ratings, years)
             missing = sum(

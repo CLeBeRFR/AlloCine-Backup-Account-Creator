@@ -7,10 +7,8 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-import requests
-
 from allocine_backup import cli
-from allocine_backup.scraper import ExportResult
+from allocine_backup.scraper import ExportResult, NetworkError
 
 PROFILE_URL = "https://www.allocine.fr/membre-Z20240115093042/"
 
@@ -73,7 +71,7 @@ class CliTest(unittest.TestCase):
         self.assertIn("URL invalide", stderr)
 
     def test_reports_network_error(self) -> None:
-        self.export_profile.side_effect = requests.ConnectionError("hors")
+        self.export_profile.side_effect = NetworkError("hors ligne")
         code, _, stderr = self.run_cli(PROFILE_URL, "-d",
                                        str(self.output_dir))
         self.assertEqual(code, 1)

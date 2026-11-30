@@ -51,12 +51,18 @@ jobs:
       - name: Run tests
         run: python -m unittest discover -s tests -t .
 
+      # Scrapling and its stealth browser load data files at runtime, and
+      # patchright ships the Node driver that downloads Chromium on demand
       - name: Build executable
         run: >
           pyinstaller --onefile --windowed --name AlloCine-Backup
           --icon allocine_backup/assets/logo.ico
           --collect-data allocine_backup
           --collect-data customtkinter
+          --collect-all scrapling
+          --collect-all patchright
+          --collect-data browserforge
+          --collect-data apify_fingerprint_datapoints
           allocine_backup/gui.py
 
       # Fails if the window cannot start (missing module or data file)
